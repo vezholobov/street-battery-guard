@@ -1,0 +1,4 @@
+/dist/
+/battery-guard
+*.log
+guard.conf
