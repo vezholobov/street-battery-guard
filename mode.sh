@@ -1,30 +1,28 @@
 #!/bin/sh
-# mode.sh — режимы заряда АКБ (street-battery-guard): wire|street|off|status.
+# mode.sh — режимы заряда АКБ (street-battery-guard): home|wire|street|off|status.
 # stdout — текст для голосовой озвучки (exec-правила бриджей);
 # журнал — guard.log рядом с конфигом.
 #
 # Пороги берутся из guard.conf (те же, что у демона battery-guard); при
-# отсутствии конфига — значения по умолчанию (wire 50/45, street 90/85).
+# отсутствии конфига — значения по умолчанию (Дом 45–50%, Улица до 100%).
 #
 # Семантика switch-узла (проверено вживую 21.12.2026, IP2366): 1=зарядка
 # включена, 0=выключена. У контроллера нет power path: при выключенном
-# заряде система питается от батареи, поэтому режимы работают неглубоким
-# циклированием в полосе порогов (то же делает демон battery-guard — здесь
-# только немедленное применение и озвучка статуса).
+# заряде система питается от батареи, поэтому режим «Дом» работает
+# неглубоким циклированием в полосе порогов.
 DIR=$(dirname "$0")
 CONF=$DIR/guard.conf
 MODE_FILE=$DIR/mode
 LOG=$DIR/guard.log
 
-# Значения по умолчанию (совпадают с DefaultConfig демона).
+# Значения по умолчанию (совпадают с Config::default демона и плагина).
 DEF_CHARGER=/sys/class/ip2366_cls/ip2366_charger
 DEF_BATTERY=/sys/class/power_supply/battery
-DEF_SWITCH=***
-CONF=$CONF
+DEF_SWITCH=switch_charge
 DEF_WIRE_HI=50
 DEF_WIRE_LO=45
-DEF_STREET_HI=90
-DEF_STREET_LO=85
+DEF_STREET_HI=100
+DEF_STREET_LO=95
 
 conf_val() {
 	grep -E "^$1=" "$CONF" 2>/dev/null | head -1 | cut -d= -f2 | tr -d ' \r'
@@ -62,9 +60,15 @@ case "$bstat" in
   *) zaryad="не заряжается";;
 esac
 case "$mode_now" in
-  wire) mname="на проводе";;
-  street) mname="улица";;
-  *) mname="обычный";;
+  wire|home) mname="Дом (${WIRE_LO}–${WIRE_HI}%)";;
+  street)
+    if [ "$STREET_HI" -ge 100 ]; then
+      mname="Улица (до 100%)"
+    else
+      mname="Улица (${STREET_LO}–${STREET_HI}%)"
+    fi
+    ;;
+  *) mname="Без лимита (до 100%)";;
 esac
 
 set_mode() {
@@ -76,13 +80,13 @@ set_mode() {
       street) hi=$STREET_HI; lo=$STREET_LO;;
       off) hi=101; lo=0;;
     esac
-    if [ "$cap" -ge "$hi" ]; then
+    if [ "$m" = "off" ] || [ "$hi" -ge 100 ]; then
+      if [ "$sw" = "0" ]; then
+        echo 1 > "$SWITCH" 2>/dev/null && log "режим $m (до 100%): switch=1"
+      fi
+    elif [ "$cap" -ge "$hi" ]; then
       if [ "$sw" != "0" ]; then
         echo 0 > "$SWITCH" 2>/dev/null && log "кап=$cap >= $hi: switch=0"
-      fi
-    elif [ "$m" = "off" ]; then
-      if [ "$sw" = "0" ]; then
-        echo 1 > "$SWITCH" 2>/dev/null && log "режим off: switch=1"
       fi
     elif [ "$cap" -le "$lo" ]; then
       if [ "$sw" = "0" ]; then
@@ -92,9 +96,15 @@ set_mode() {
   fi
   log "режим=$m кап=$cap темп=$temp switch=$sw"
   case "$m" in
-    wire) echo "Режим на проводе: заряд ограничен $WIRE_HI процентами. Сейчас $cap процентов.";;
-    street) echo "Режим улица: заряжаю до $STREET_HI процентов. Сейчас $cap процентов.";;
-    off) echo "Лимит снят: заряжаю до ста процентов. Сейчас $cap процентов.";;
+    wire) echo "Режим Дом: заряд ограничен полосой ${WIRE_LO}–${WIRE_HI} процентов. Сейчас ${cap} процентов.";;
+    street)
+      if [ "$STREET_HI" -ge 100 ]; then
+        echo "Режим Улица: заряжаю до 100 процентов. Сейчас ${cap} процентов."
+      else
+        echo "Режим Улица: заряжаю до ${STREET_HI} процентов. Сейчас ${cap} процентов."
+      fi
+      ;;
+    off) echo "Лимит снят: заряжаю до ста процентов. Сейчас ${cap} процентов.";;
   esac
   if [ -z "$volt" ]; then
     echo "Кабель не подключён, лимит применю при подключении."
@@ -103,10 +113,11 @@ set_mode() {
 }
 
 case "$1" in
-  wire|street|off) set_mode "$1";;
+  home|wire) set_mode wire;;
+  street|off) set_mode "$1";;
   status)
     echo "Режим батареи: $mname, заряд $cap процентов, $zaryad.";;
   *)
-    echo "Не понял режим. Скажи: режим на проводе, режим улица, или статус батареи.";;
+    echo "Не понял режим. Скажи: режим дом, режим улица, или статус батареи.";;
 esac
 exit 0

@@ -1,13 +1,21 @@
 [package]
 name = "battery-guard"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 license = "MIT"
-description = "Хранитель режимов заряда АКБ Яндекс Станции Стрит (IP2366/CW2217)"
+description = "Хранитель режимов заряда АКБ Яндекс Станции Стрит (IP2366/CW2217) + плагин YaJarvis"
+
+[lib]
+name = "battery_guard"
+path = "src/lib.rs"
 
 [[bin]]
 name = "battery-guard"
 path = "src/main.rs"
+
+[[bin]]
+name = "plugin"
+path = "src/bin/plugin.rs"
 
 [profile.release]
 opt-level = "s"
