@@ -1,0 +1,25 @@
+#!/bin/sh
+# battery-guard — хранитель заряда АКБ (street-battery-guard), /data/opt/battery-guard.
+# Ставится в /etc/init.d/S96battery-guard (rootfs при этом нужно перемонтировать rw).
+# Удалить этот файл = выключить автозапуск.
+case "$1" in
+start)
+    if [ -x /data/opt/battery-guard/battery-guard ] && ! pidof battery-guard >/dev/null 2>&1; then
+        (cd /data/opt/battery-guard && nohup ./battery-guard -config guard.conf -mode-file mode -log guard.log >/dev/null 2>&1 </dev/null &)
+    fi
+    ;;
+stop)
+    kill $(pidof battery-guard) 2>/dev/null
+    ;;
+restart)
+    stop; sleep 1; start
+    ;;
+status)
+    if pidof battery-guard >/dev/null 2>&1; then
+        echo "battery-guard: работает"
+    else
+        echo "battery-guard: остановлен"
+    fi
+    ;;
+esac
+exit 0
