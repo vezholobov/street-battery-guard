@@ -4,7 +4,7 @@
 # журнал — guard.log рядом с конфигом.
 #
 # Пороги берутся из guard.conf (те же, что у демона battery-guard); при
-# отсутствии конфига — значения по умолчанию (Дом 45–50%, Улица до 100%).
+# отсутствии конфига — значения по умолчанию (Дом 45–50%, Улица 90–95%).
 #
 # Семантика switch-узла (проверено вживую 21.12.2026, IP2366): 1=зарядка
 # включена, 0=выключена. У контроллера нет power path: при выключенном
@@ -21,8 +21,10 @@ DEF_BATTERY=/sys/class/power_supply/battery
 DEF_SWITCH=switch_charge
 DEF_WIRE_HI=50
 DEF_WIRE_LO=45
-DEF_STREET_HI=100
-DEF_STREET_LO=95
+DEF_STREET_HI=95
+DEF_STREET_LO=90
+TEMP_STOP=$(grep '^temp_stop=' "$CONF" 2>/dev/null | cut -d= -f2 | head -1)
+case "$TEMP_STOP" in ''|*[!0-9]*) TEMP_STOP=450;; esac
 
 conf_val() {
 	grep -E "^$1=" "$CONF" 2>/dev/null | head -1 | cut -d= -f2 | tr -d ' \r'
@@ -46,11 +48,14 @@ temp=$(rd "$BAT/temp")
 bstat=$(rd "$BAT/status")
 sw=$(rd "$SWITCH")
 VBUS_NODE=$(conf_val vbus_node)
+grep -q '^vbus_node=' "$CONF" 2>/dev/null || VBUS_NODE=charge_voltage
 if [ -n "$VBUS_NODE" ]; then
 	volt=$(rd "$CHARGER_DIR/$VBUS_NODE")
+	[ "$volt" -gt 0 ] 2>/dev/null || volt=''
 else
 	volt=x
 fi
+case "$sw" in 0|1) ;; *) volt='';; esac
 mode_now=$(rd "$MODE_FILE")
 [ -z "$mode_now" ] && mode_now=wire
 
@@ -80,7 +85,17 @@ set_mode() {
       street) hi=$STREET_HI; lo=$STREET_LO;;
       off) hi=101; lo=0;;
     esac
-    if [ "$m" = "off" ] || [ "$hi" -ge 100 ]; then
+    if [ -z "$temp" ] || ! [ "$temp" -lt "$TEMP_STOP" ] 2>/dev/null; then
+      if [ -n "$temp" ] && [ "$temp" -ge "$TEMP_STOP" ] 2>/dev/null; then
+        [ "$sw" != 1 ] || echo 0 > "$SWITCH" || { echo 'Не удалось отключить зарядку.'; exit 1; }
+        [ "$(rd "$SWITCH")" = 0 ] || { echo 'Отключение зарядки не подтверждено.'; exit 1; }
+        log "термозащита: режим=$m кап=$cap темп=$temp"
+        echo 'Режим сохранён. Зарядка заблокирована из-за высокой температуры аккумулятора.'
+      else
+        echo 'Режим сохранён. Температура неизвестна, переключатель не изменён.'
+      fi
+      exit 0
+    elif [ "$m" = "off" ] || [ "$hi" -ge 100 ]; then
       if [ "$sw" = "0" ]; then
         echo 1 > "$SWITCH" 2>/dev/null && log "режим $m (до 100%): switch=1"
       fi

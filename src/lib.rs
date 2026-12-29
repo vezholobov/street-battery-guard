@@ -4,6 +4,7 @@
 //!
 //! Общее ядро для автономного демона `battery-guard` и плагина YaJarvis `plugin`.
 
+pub mod alerts;
 pub mod json;
 
 use std::fs::{self, OpenOptions};
@@ -50,8 +51,8 @@ impl Default for Config {
             vbus_node: "charge_voltage".into(),
             wire_hi: 50,
             wire_lo: 45,
-            street_hi: 100,
-            street_lo: 95,
+            street_hi: 95,
+            street_lo: 90,
             temp_stop: 450,
             interval: Duration::from_secs(45),
         }
@@ -135,9 +136,8 @@ pub fn load_config(path: &str) -> Result<Config, String> {
         let key = key.trim();
         let value = value.trim();
         let bad = |what: &str| format!("{path}:{}: {what}: \"{value}\"", i + 1);
-        let parse_i = |what: &str| -> Result<i32, String> {
-            value.parse::<i32>().map_err(|_| bad(what))
-        };
+        let parse_i =
+            |what: &str| -> Result<i32, String> { value.parse::<i32>().map_err(|_| bad(what)) };
         match key {
             "charger_dir" => cfg.charger_dir = value.to_string(),
             "battery_dir" => cfg.battery_dir = value.to_string(),
@@ -162,19 +162,30 @@ pub fn load_config(path: &str) -> Result<Config, String> {
     Ok(cfg)
 }
 
-/// Атомарно записывает файл (через временный .tmp и rename, с откатом на прямую запись).
+/// Не открываем существующий временный файл и не обрезаем старый конфиг при сбое.
 pub fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(parent);
-        }
+    use std::os::unix::fs::OpenOptionsExt;
+    if path.is_symlink() {
+        return Err(format!("{}: символьная ссылка", path.display()));
     }
-    let tmp = path.with_extension("tmp");
-    if fs::write(&tmp, content).is_ok() && fs::rename(&tmp, path).is_ok() {
-        return Ok(());
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let _ = fs::remove_file(&tmp);
-    fs::write(path, content).map_err(|e| format!("{}: {e}", path.display()))
+    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), now_unix()));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let res = f
+        .write_all(content.as_bytes())
+        .and_then(|_| f.sync_all())
+        .and_then(|_| fs::rename(&tmp, path));
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res.map_err(|e| format!("{}: {e}", path.display()))
 }
 
 pub fn write_config(path: &Path, cfg: &Config) -> Result<(), String> {
@@ -190,7 +201,7 @@ pub fn write_config(path: &Path, cfg: &Config) -> Result<(), String> {
 pub enum Mode {
     /// «Дом» / «на проводе» — ограничение заряда полосой (по умолчанию 45–50%).
     Wire,
-    /// «Улица» — заряд до street_hi (по умолчанию 100%, полный заряд).
+    /// «Улица» — полоса 90–95% по умолчанию, опционально до 100%.
     Street,
     /// Без ограничения (заряд до 100%).
     Off,
@@ -200,13 +211,20 @@ impl Mode {
     pub fn parse(name: &str) -> Option<Mode> {
         let lower = name.trim().to_lowercase();
         match lower.as_str() {
-            "wire" | "home" | "дом" | "дома" | "домашний" | "на проводе" | "провод"
-            | "кабель" => Some(Mode::Wire),
-            "street" | "улица" | "на улицу" | "уличный" | "макс" | "максимум" | "полный"
-            | "100" => Some(Mode::Street),
-            "off" | "выкл" | "выключен" | "без лимита" | "без ограничения" | "обычный" => {
-                Some(Mode::Off)
+            "wire" | "home" | "дом" | "дома" | "домашний" | "на проводе" | "провод" | "кабель" => {
+                Some(Mode::Wire)
             }
+            "street" | "улица" | "на улицу" | "уличный" => Some(Mode::Street),
+            "макс"
+            | "максимум"
+            | "полный"
+            | "100"
+            | "off"
+            | "выкл"
+            | "выключен"
+            | "без лимита"
+            | "без ограничения"
+            | "обычный" => Some(Mode::Off),
             _ => None,
         }
     }
@@ -271,6 +289,9 @@ pub fn decide(mode: Mode, cap: i32, temp: Option<i32>, sw: i32, cfg: &Config) ->
         if t >= cfg.temp_stop {
             return (0, format!("термозащита {:.1}°C", t as f64 / 10.0));
         }
+    } else {
+        // Не снимать уже установленную тепловую блокировку при сбое датчика.
+        return (sw, "температура неизвестна: сохраняю состояние".into());
     }
     if mode == Mode::Off {
         return (1, "режим off: без лимита".to_string());
@@ -296,6 +317,9 @@ pub fn decide(mode: Mode, cap: i32, temp: Option<i32>, sw: i32, cfg: &Config) ->
 pub struct BatterySnapshot {
     pub capacity: Result<i32, String>,
     pub temp_tenths: Option<i32>,
+    pub current_ua: Option<i32>,
+    pub voltage_uv: Option<i32>,
+    pub usb_volts: Option<i32>,
     pub status: String,
     pub switch_charge: Option<i32>,
     pub cable_connected: bool,
@@ -309,15 +333,21 @@ impl BatterySnapshot {
         let temp_tenths = read_int(&bat.join("temp")).ok();
         let status = read_str(&bat.join("status")).unwrap_or_default();
         let switch_charge = read_int(&chg.join(&cfg.switch_node)).ok();
-        let vbus_ok = if cfg.vbus_node.is_empty() {
-            switch_charge.is_some()
+        let vbus = if cfg.vbus_node.is_empty() {
+            None
         } else {
-            read_int(&chg.join(&cfg.vbus_node)).is_ok()
+            read_int(&chg.join(&cfg.vbus_node)).ok()
         };
-        let cable_connected = vbus_ok && switch_charge.is_some();
+        let cable_connected = (cfg.vbus_node.is_empty() || vbus.is_some_and(|v| v > 0))
+            && matches!(switch_charge, Some(0 | 1));
+        // power_supply отдаёт микроамперы и микровольты. У IP2366 charge_voltage
+        // относится к USB и измеряется в вольтах, не к пакету элементов.
         BatterySnapshot {
             capacity,
             temp_tenths,
+            current_ua: read_int(&bat.join("current_now")).ok(),
+            voltage_uv: read_int(&bat.join("voltage_now")).ok().filter(|v| *v > 0),
+            usb_volts: vbus.filter(|v| cfg.vbus_node == "charge_voltage" && (0..=48).contains(v)),
             status,
             switch_charge,
             cable_connected,
@@ -325,40 +355,49 @@ impl BatterySnapshot {
     }
 
     pub fn charging_ru(&self) -> &'static str {
+        if self.cable_connected && self.switch_charge == Some(0) {
+            return "зарядка на паузе";
+        }
         match self.status.as_str() {
-            "Charging" => "заряжается",
             "Full" => "заряжена полностью",
-            _ => {
-                if self.cable_connected {
-                    "зарядка на паузе"
-                } else {
-                    "не заряжается, кабель не подключён"
-                }
-            }
+            _ if self.current_ua.is_some_and(|i| i < 0) => "разряжается",
+            "Charging" => "заряжается",
+            "Discharging" => "разряжается",
+            "Not charging" => "не заряжается",
+            _ => "состояние зарядки неизвестно",
         }
     }
 
-    /// Человекочитаемый статус для голоса и карточки панели.
+    /// Снимок для панели и голосовых запросов. Недоступный датчик не равен нулю.
     pub fn format_status_ru(&self, mode: Mode, cfg: &Config) -> String {
-        let cap = match self.capacity {
-            Ok(c) => c,
-            Err(_) => {
-                return format!(
-                    "Датчик батареи недоступен (нужна Яндекс Станция Стрит с IP2366/CW2217). Текущий режим в настройках: «{}».",
-                    mode.ru_desc(cfg)
-                );
-            }
-        };
-        let mut out = format!(
-            "Заряд батареи {cap}%, {}. Режим «{}».",
-            self.charging_ru(),
-            mode.ru_desc(cfg)
+        let cap = self
+            .capacity
+            .as_ref()
+            .map(|n| format!("{n}%"))
+            .unwrap_or_else(|_| "нет данных".into());
+        let measure = |value: Option<String>| value.unwrap_or_else(|| "нет данных".into());
+        let temp = measure(
+            self.temp_tenths
+                .map(|t| format!("{:.1} °C", t as f64 / 10.0)),
         );
-        if let Some(t) = self.temp_tenths {
-            let deg = t as f64 / 10.0;
-            out.push_str(&format!(" Температура {deg:.1}°C."));
-            if t >= cfg.temp_stop {
-                out.push_str(" Активна защита от перегрева.");
+        let current = measure(self.current_ua.map(|i| match i {
+            0 => "0 мА".into(),
+            _ if i % 1000 == 0 => format!("{:+} мА", i / 1000),
+            _ => format!("{:+.3} мА", i as f64 / 1000.0),
+        }));
+        let voltage = measure(
+            self.voltage_uv
+                .map(|v| format!("{:.3} В", v as f64 / 1_000_000.0)),
+        );
+        let usb = measure(self.usb_volts.map(|v| format!("{v} В")));
+        let mut out = format!("АКБ: {cap}, {}. Режим «{}».\nТемпература: {temp} (порог {:.1} °C).\nТок АКБ: {current}. Напряжение АКБ: {voltage}. Вход USB: {usb}.", self.charging_ru(),mode.ru_desc(cfg),cfg.temp_stop as f64/10.0);
+        if self.temp_tenths.is_some_and(|t| t >= cfg.temp_stop) && self.cable_connected {
+            if self.switch_charge == Some(0) {
+                out.push_str("\nЗарядка заблокирована из-за высокой температуры по датчику АКБ. Дайте колонке остыть.");
+            } else {
+                out.push_str(
+                    "\nВысокая температура по датчику АКБ. Отключение зарядки не подтверждено.",
+                );
             }
         }
         out
@@ -385,7 +424,13 @@ pub fn apply_mode_now(
             }
             if desired != sw && !dry_run {
                 let switch_path = Path::new(&cfg.charger_dir).join(&cfg.switch_node);
-                let _ = fs::write(&switch_path, desired.to_string());
+                fs::write(&switch_path, desired.to_string())
+                    .map_err(|e| format!("Режим сохранён, но не удалось изменить зарядку: {e}"))?;
+                if read_int(&switch_path).ok() != Some(desired) {
+                    return Err(
+                        "Режим сохранён, но контроллер не подтвердил переключение зарядки.".into(),
+                    );
+                }
             }
         }
     }
@@ -444,7 +489,7 @@ pub fn standalone_daemon_running() -> bool {
         }
         let comm_path = entry.path().join("comm");
         if let Ok(comm) = fs::read_to_string(&comm_path) {
-            if comm.trim() == "battery-guard" {
+            if comm.trim() == "battery-guard" && fs::read_link(entry.path().join("exe")).is_ok() {
                 return true;
             }
         }
@@ -559,7 +604,11 @@ mod tests {
         assert_eq!(decide(Mode::Wire, 47, Some(350), 0, &c).0, 0);
         assert_eq!(decide(Mode::Wire, 47, Some(350), 1, &c).0, 1);
 
-        // Улица по умолчанию (street_hi=100): всегда заряжает до 100%, даже с 97%
+        assert_eq!(decide(Mode::Street, 95, Some(350), 1, &c).0, 0);
+        assert_eq!(decide(Mode::Street, 92, Some(350), 0, &c).0, 0);
+        assert_eq!(decide(Mode::Street, 90, Some(350), 0, &c).0, 1);
+        c.street_hi = 100;
+        // При явном выборе 100% зарядка не ограничена по уровню.
         assert_eq!(decide(Mode::Street, 48, Some(350), 0, &c).0, 1);
         assert_eq!(decide(Mode::Street, 97, Some(350), 0, &c).0, 1);
         assert_eq!(decide(Mode::Street, 100, Some(350), 0, &c).0, 1);
@@ -576,10 +625,15 @@ mod tests {
     fn decide_temp_has_priority() {
         let c = cfg();
         assert_eq!(decide(Mode::Off, 20, Some(450), 1, &c).0, 0);
-        assert!(decide(Mode::Off, 20, Some(450), 1, &c).1.contains("термозащита"));
+        assert!(decide(Mode::Off, 20, Some(450), 1, &c)
+            .1
+            .contains("термозащита"));
         assert_eq!(decide(Mode::Street, 20, Some(450), 1, &c).0, 0);
         assert_eq!(decide(Mode::Off, 20, Some(449), 0, &c).0, 1);
-        assert_eq!(decide(Mode::Wire, 45, None, 0, &c).0, 1);
+        assert_eq!(decide(Mode::Wire, 45, None, 0, &c).0, 0);
+        assert_eq!(decide(Mode::Off, 4, None, 0, &c).0, 0);
+        assert_eq!(decide(Mode::Off, 4, Some(449), 0, &c).0, 1);
+        assert_eq!(decide(Mode::Off, 4, Some(450), 1, &c).0, 0);
     }
 
     #[test]
@@ -606,11 +660,13 @@ mod tests {
         fs::write(bat.join("temp"), "365\n").unwrap();
         fs::write(bat.join("status"), "Discharging\n").unwrap();
         fs::write(chg.join("switch_charge"), "0\n").unwrap();
-        fs::write(chg.join("charge_voltage"), "5000\n").unwrap();
+        fs::write(chg.join("charge_voltage"), "5\n").unwrap();
 
-        let mut c = Config::default();
-        c.battery_dir = bat.to_string_lossy().into();
-        c.charger_dir = chg.to_string_lossy().into();
+        let c = Config {
+            battery_dir: bat.to_string_lossy().into(),
+            charger_dir: chg.to_string_lossy().into(),
+            ..Config::default()
+        };
         let conf_path = dir.join("guard.conf");
         write_config(&conf_path, &c).unwrap();
         let loaded = load_config(conf_path.to_str().unwrap()).unwrap();
@@ -619,15 +675,25 @@ mod tests {
         let mode_path = dir.join("mode");
         let reply = apply_mode_now(Mode::Street, &mode_path, &c, false).unwrap();
         assert!(reply.contains("Улица"));
-        assert!(reply.contains("100%"));
+        assert!(reply.contains("95%"));
         assert_eq!(fs::read_to_string(&mode_path).unwrap().trim(), "street");
-        assert_eq!(fs::read_to_string(chg.join("switch_charge")).unwrap().trim(), "1");
+        assert_eq!(
+            fs::read_to_string(chg.join("switch_charge"))
+                .unwrap()
+                .trim(),
+            "1"
+        );
 
         let reply2 = apply_mode_now(Mode::Wire, &mode_path, &c, false).unwrap();
         assert!(reply2.contains("Дом"));
         assert!(reply2.contains("45–50%"));
         assert_eq!(fs::read_to_string(&mode_path).unwrap().trim(), "wire");
-        assert_eq!(fs::read_to_string(chg.join("switch_charge")).unwrap().trim(), "0");
+        assert_eq!(
+            fs::read_to_string(chg.join("switch_charge"))
+                .unwrap()
+                .trim(),
+            "0"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

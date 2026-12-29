@@ -35,9 +35,14 @@ cp "$BIN_DIR/plugin" "$STAGE/plugin"
 chmod 755 "$STAGE/plugin"
 cp plugin.json "$STAGE/plugin.json"
 cp icon.svg "$STAGE/icon.svg"
+cp "$OUT/battery-guard" mode.sh init.d/S96battery-guard "$STAGE/"
 
 rm -f "$OUT/$ZIP_NAME"
-(cd "$STAGE" && zip -q -9 "$OLDPWD/$OUT/$ZIP_NAME" plugin plugin.json icon.svg)
+(cd "$STAGE" && zip -q -9 "$OLDPWD/$OUT/$ZIP_NAME" plugin plugin.json icon.svg battery-guard mode.sh S96battery-guard)
+if [ "$TARGET" = arm ]; then
+	cp mode.sh init.d/S96battery-guard install.sh guard.conf.example "$OUT/"
+	(cd "$OUT" && sha256sum "$ZIP_NAME" battery-guard mode.sh S96battery-guard install.sh guard.conf.example > SHA256SUMS)
+fi
 
 ls -la "$OUT/battery-guard" "$OUT/$ZIP_NAME"
 file "$OUT/battery-guard" 2>/dev/null || true

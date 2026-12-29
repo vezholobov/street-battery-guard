@@ -1,9 +1,9 @@
-//! YaJarvis Rust-плагин (protocol api: 1) для street-battery-guard.
+//! YaJarvis Rust-плагин (protocol api: 2) для street-battery-guard.
 //!
 //! Возможности:
-//!   * ИИ-инструменты: `battery_status`, `battery_set_mode` (Дом 45–50%, Улица до 100%, Без лимита);
-//!   * быстрые голосовые команды («какой заряд», «какой режим», «включи режим дом/улица»);
-//!   * кнопки карточки в панели YaJarvis (`status`, `mode-home`, `mode-street`);
+//!   * ИИ-инструменты: `battery_status`, `battery_set_mode` (Дом 45–50%, Улица 90–95%, Без лимита);
+//!   * быстрые голосовые команды, голосовые предупреждения при перегреве;
+//!   * телеметрия, переключение режимов и установка демона в карточке YaJarvis;
 //!   * встроенный фоновый цикл контроля заряда (автоматически уступает место отдельному
 //!     демону `battery-guard`, если тот запущен, и синхронизирует с ним `mode` и `guard.conf`).
 
@@ -19,13 +19,17 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-const PROTOCOL_API: i64 = 1;
+#[path = "../panel.rs"]
+mod panel;
+
+const PROTOCOL_API: i64 = 2;
 const MAX_FRAME: usize = 4 << 20;
 
 struct State {
     cfg: Config,
     guard_dir: String,
     fast_commands: bool,
+    thermal_voice: bool,
     stop: bool,
 }
 
@@ -34,6 +38,7 @@ impl State {
         State {
             cfg: Config::default(),
             guard_dir: "/data/opt/battery-guard".into(),
+            thermal_voice: true,
             fast_commands: true,
             stop: false,
         }
@@ -47,7 +52,12 @@ impl State {
             return None;
         }
         let p = Path::new(trimmed);
-        if p.is_dir() {
+        if p.is_dir()
+            && !p.is_symlink()
+            && ["mode", "guard.conf", "battery-guard"]
+                .iter()
+                .any(|f| p.join(f).is_file())
+        {
             Some(p.to_path_buf())
         } else {
             None
@@ -64,6 +74,9 @@ impl State {
     fn apply_settings(&mut self, settings: &Value, sync_external_conf: bool) {
         if let Some(dir) = settings.get("guard_dir").and_then(Value::as_str) {
             self.guard_dir = dir.trim().to_string();
+        }
+        if let Some(voice) = settings.get("thermal_voice").and_then(Value::as_bool) {
+            self.thermal_voice = voice;
         }
         if let Some(fast) = settings.get("fast_commands").and_then(Value::as_bool) {
             self.fast_commands = fast;
@@ -119,7 +132,7 @@ impl State {
 
         if let Some(v) = settings.get("temp_stop").and_then(Value::as_i64) {
             // В панели задаётся в целых °C (35..55), в Config хранится в десятых долях °C.
-            let c = (v as i32).clamp(30, 70);
+            let c = v.clamp(35, 55) as i32;
             self.cfg.temp_stop = c * 10;
         }
 
@@ -127,7 +140,10 @@ impl State {
             if let Some(dir) = self.external_dir() {
                 let conf_path = dir.join("guard.conf");
                 if let Err(e) = write_config(&conf_path, &self.cfg) {
-                    eprintln!("street-battery-guard: не удалось обновить {}: {e}", conf_path.display());
+                    eprintln!(
+                        "street-battery-guard: не удалось обновить {}: {e}",
+                        conf_path.display()
+                    );
                 }
             }
         }
@@ -150,8 +166,8 @@ fn read_frame(r: &mut impl Read) -> io::Result<Option<Value>> {
     }
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf)?;
-    let text = std::str::from_utf8(&buf)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let text =
+        std::str::from_utf8(&buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let val = json::parse(text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok(Some(val))
 }
@@ -179,8 +195,8 @@ fn tool_definitions() -> Value {
                 "description",
                 Value::s(
                     "Узнать текущий заряд аккумулятора колонки в процентах, идёт ли зарядка, \
-                     подключён ли кабель, температуру и активный режим АКБ («Дом» 45–50% или \
-                     «Улица» до 100%). Вызывай при вопросах «какой заряд», «сколько процентов», \
+                     подключён ли кабель, температуру, ток и напряжение АКБ, напряжение USB, \
+                     активный режим. Вызывай при вопросах «какой заряд», «сколько процентов», \
                      «какой режим батареи/АКБ», «заряжается ли колонка».",
                 ),
             ),
@@ -202,7 +218,7 @@ fn tool_definitions() -> Value {
                     "Переключить режим зарядки аккумулятора колонки. \
                      «home» (режим Дом / на проводе) — ограничивает заряд полосой 45–50% для \
                      сохранения ресурса АКБ на постоянном питании. \
-                     «street» (режим Улица) — заряжает аккумулятор до 100% перед выходом. \
+                     «street» (режим Улица) — настраиваемый предел перед выходом, обычно 95%. \
                      «off» — снимает ограничение заряда (до 100%). \
                      Вызывай при просьбах «включи режим улица», «включи режим дом», \
                      «заряди до ста», «ограничь заряд».",
@@ -230,7 +246,7 @@ fn tool_definitions() -> Value {
                                     "description",
                                     Value::s(
                                         "Режим зарядки: home — Дом (45–50%), \
-                                         street — Улица (заряд до 100%), off — без лимита.",
+                                         street — Улица (обычно 90–95%), off — без лимита по уровню.",
                                     ),
                                 ),
                             ]),
@@ -290,6 +306,14 @@ fn match_fast_command(text: &str) -> Option<FastCmd> {
         "уровень заряда батареи",
         "статус батареи",
         "статус акб",
+        "какой ток зарядки",
+        "какой ток заряда",
+        "какое напряжение аккумулятора",
+        "какое напряжение батареи",
+        "какой вольтаж акб",
+        "какая температура аккумулятора",
+        "какая температура акб",
+        "какая температура батареи",
         "состояние батареи",
         "состояние акб",
         "какой режим",
@@ -327,7 +351,7 @@ fn match_fast_command(text: &str) -> Option<FastCmd> {
         return Some(FastCmd::SetMode(Mode::Wire));
     }
 
-    // Режим «Улица» (заряд до 100%)
+    // Режим «Улица» (по умолчанию 90–95%)
     const STREET_EXACT: &[&str] = &[
         "режим улица",
         "включи режим улица",
@@ -342,19 +366,19 @@ fn match_fast_command(text: &str) -> Option<FastCmd> {
         "включи уличный режим",
         "батарея режим улица",
         "акб режим улица",
+    ];
+    if STREET_EXACT.contains(&t.as_str()) {
+        return Some(FastCmd::SetMode(Mode::Street));
+    }
+
+    // Снять лимит по заряду, но не термозащиту
+    const OFF_EXACT: &[&str] = &[
         "заряди до ста",
         "заряди до ста процентов",
         "заряди до 100",
         "заряди до 100 процентов",
         "заряжай до ста",
         "заряжай до 100",
-    ];
-    if STREET_EXACT.contains(&t.as_str()) {
-        return Some(FastCmd::SetMode(Mode::Street));
-    }
-
-    // Снять лимит
-    const OFF_EXACT: &[&str] = &[
         "сними лимит заряда",
         "сними ограничение заряда",
         "режим без лимита",
@@ -427,6 +451,14 @@ fn handle_request(
                 "status" => do_status(&st),
                 "mode-home" => do_set_mode(&st, Mode::Wire)?,
                 "mode-street" => do_set_mode(&st, Mode::Street)?,
+                "mode-off" => do_set_mode(&st, Mode::Off)?,
+                "daemon-status" => return Ok(panel::status()),
+                "install-daemon" => return Ok(panel::install(&st, params)),
+                "test-alert" => {
+                    say("Проверка оповещения. При перегреве аккумулятора я сообщу о блокировке зарядки.")
+                        .map_err(|e| e.to_string())?;
+                    "Запрос на озвучку отправлен в Джарвис. Зарядка не изменена.".into()
+                }
                 _ => return Err(format!("Неизвестное действие «{action}»")),
             };
             Ok(Value::obj(vec![("message", Value::s(message))]))
@@ -435,99 +467,103 @@ fn handle_request(
     }
 }
 
-/// Фоновый цикл контроля заряда. Если рядом запущен автономный демон `battery-guard`,
-/// тик пропускается (нет гонки за `switch_charge`); иначе плагин сам охраняет АКБ.
+// API 2: ядро и плагин нумеруют вызовы независимо. Захватываем stdout только
+// на один полный кадр: оповещение и ответ на команду могут совпасть по времени.
+fn say(text: &str) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let request = Value::obj(vec![
+        ("id", Value::n(id as i64)),
+        ("method", Value::s("say")),
+        ("params", Value::obj(vec![("text", Value::s(text))])),
+    ]);
+    write_frame(&mut io::stdout().lock(), &request)
+}
+
+fn respond(call: &Value, response: Result<Value, String>) -> io::Result<()> {
+    let id = call
+        .get("id")
+        .cloned()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "нет id запроса"))?;
+    let body = match response {
+        Ok(result) => ("result", result),
+        Err(error) => ("error", Value::s(error)),
+    };
+    write_frame(
+        &mut io::stdout().lock(),
+        &Value::obj(vec![("id", id), body]),
+    )
+}
+
+/// Датчики читаем и при внешнем демоне: ему уступаем запись, но не оповещения.
 fn spawn_guard_loop(shared: Arc<(Mutex<State>, Condvar)>) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut tick: u64 = 0;
+        let start = std::time::Instant::now();
+        let mut alerts = battery_guard::alerts::Alerts::default();
         let (lock, cv) = &*shared;
-        loop {
-            let (cfg, mode_file, stopped) = {
-                let st = lock.lock().unwrap();
-                (st.cfg.clone(), st.mode_file(), st.stop)
-            };
-            if stopped {
-                break;
-            }
+        let mut st = lock.lock().unwrap();
+        while !st.stop {
             tick += 1;
-
-            if !standalone_daemon_running() {
-                let mode = read_mode(&mode_file);
-                let snap = BatterySnapshot::read(&cfg);
-                if snap.cable_connected {
-                    if let (Ok(cap), Some(sw)) = (snap.capacity, snap.switch_charge) {
-                        let (desired, reason) = decide(mode, cap, snap.temp_tenths, sw, &cfg);
-                        if desired != sw {
-                            let switch_path = Path::new(&cfg.charger_dir).join(&cfg.switch_node);
-                            match fs::write(&switch_path, desired.to_string()) {
-                                Ok(()) => {
-                                    let back = read_int(&switch_path).ok();
-                                    let ok = back == Some(desired);
-                                    eprintln!(
-                                        "street-battery-guard: режим={} кап={} темп={:.1} switch {}→{} ({}){}",
-                                        mode.name(),
-                                        cap,
-                                        snap.temp_tenths.unwrap_or(0) as f64 / 10.0,
-                                        sw,
-                                        desired,
-                                        reason,
-                                        if ok { "" } else { " (не подтвердилось)" }
-                                    );
-                                }
-                                Err(e) => {
-                                    eprintln!(
-                                        "street-battery-guard: ошибка записи {}: {e}",
-                                        switch_path.display()
-                                    );
-                                }
-                            }
-                        } else if tick % HEARTBEAT == 1 {
+            let cfg = &st.cfg;
+            let snap = BatterySnapshot::read(cfg);
+            let mut observed = snap.switch_charge;
+            if let Ok(cap) = snap.capacity {
+                if let Some(sw) = observed.filter(|_| snap.cable_connected) {
+                    let mode = read_mode(&st.mode_file());
+                    let (desired, reason) = decide(mode, cap, snap.temp_tenths, sw, cfg);
+                    if desired != sw && !standalone_daemon_running() {
+                        let path = Path::new(&cfg.charger_dir).join(&cfg.switch_node);
+                        if let Err(e) = fs::write(&path, desired.to_string()) {
                             eprintln!(
-                                "street-battery-guard: пульс режим={} кап={} темп={:.1} switch={}",
-                                mode.name(),
-                                cap,
-                                snap.temp_tenths.unwrap_or(0) as f64 / 10.0,
-                                sw
+                                "street-battery-guard: ошибка записи {}: {e}",
+                                path.display()
                             );
+                        }
+                        observed = read_int(&path).ok();
+                        eprintln!("street-battery-guard: {} {cap}% switch {sw}→{desired} ({reason}), проверка={observed:?}", mode.name());
+                    } else if tick % HEARTBEAT == 1 {
+                        eprintln!(
+                            "street-battery-guard: пульс {} {cap}% switch={sw}",
+                            mode.name()
+                        );
+                    }
+                }
+                if let Some(text) = alerts.update(
+                    start.elapsed(),
+                    cap,
+                    snap.temp_tenths,
+                    cfg.temp_stop,
+                    snap.cable_connected,
+                    observed,
+                ) {
+                    eprintln!("street-battery-guard: {text}");
+                    if st.thermal_voice {
+                        if let Err(error) = say(&text) {
+                            eprintln!("street-battery-guard: say: {error}");
                         }
                     }
                 }
             }
-
             let wait = cfg.interval.max(Duration::from_secs(5));
-            let st = lock.lock().unwrap();
-            if st.stop {
-                break;
-            }
-            let _ = cv.wait_timeout(st, wait);
+            st = cv.wait_timeout(st, wait).unwrap().0;
         }
     })
 }
 
-fn main() {
+fn main() -> io::Result<()> {
     let stdin = io::stdin();
-    let stdout = io::stdout();
     let mut input = stdin.lock();
-    let mut output = stdout.lock();
 
-    let init = match read_frame(&mut input) {
-        Ok(Some(v)) => v,
-        Ok(None) => return,
-        Err(e) => {
-            eprintln!("street-battery-guard: init read error: {e}");
-            std::process::exit(1);
-        }
+    let Some(init) = read_frame(&mut input)? else {
+        return Ok(());
     };
-
     let method = init.get("method").and_then(Value::as_str).unwrap_or("");
     let params = init.get("params").unwrap_or(&Value::Null);
     let api = params.get("api").and_then(Value::as_i64).unwrap_or(0);
-    if method != "init" || api != PROTOCOL_API {
-        let _ = write_frame(
-            &mut output,
-            &Value::obj(vec![("error", Value::s("Unsupported plugin protocol"))]),
-        );
-        std::process::exit(1);
+    if method != "init" || api != PROTOCOL_API || init.get("id").is_none() {
+        return respond(&init, Err("Unsupported plugin protocol".into()));
     }
 
     let mut state = State::new();
@@ -545,53 +581,36 @@ fn main() {
         if standalone_daemon_running() { "активен" } else { "нет, работаю автономно" }
     );
 
-    let shared = Arc::new((Mutex::new(state), Condvar::new()));
-    let worker = spawn_guard_loop(shared.clone());
-
-    let init_reply = Value::obj(vec![(
-        "result",
-        Value::obj(vec![
+    respond(
+        &init,
+        Ok(Value::obj(vec![
             ("api", Value::n(PROTOCOL_API)),
             ("tools", tool_definitions()),
-        ]),
-    )]);
-    if let Err(e) = write_frame(&mut output, &init_reply) {
-        eprintln!("street-battery-guard: init write error: {e}");
-        std::process::exit(1);
-    }
-
-    loop {
-        let call = match read_frame(&mut input) {
-            Ok(Some(v)) => v,
-            Ok(None) => break,
-            Err(e) => {
-                eprintln!("street-battery-guard: frame read error: {e}");
-                break;
+        ])),
+    )?;
+    let shared = Arc::new((Mutex::new(state), Condvar::new()));
+    let worker = spawn_guard_loop(shared.clone());
+    let result = (|| {
+        while let Some(call) = read_frame(&mut input)? {
+            let Some(method) = call.get("method").and_then(Value::as_str) else {
+                // Ответ ядра на say, а не новый вызов.
+                if let Some(err) = call.get("error") {
+                    eprintln!("street-battery-guard: say: {}", err.to_json_string());
+                }
+                continue;
+            };
+            if method == "shutdown" {
+                return respond(&call, Ok(Value::Null));
             }
-        };
-        let method = call.get("method").and_then(Value::as_str).unwrap_or("");
-        let params = call.get("params").unwrap_or(&Value::Null);
-        if method == "shutdown" {
-            let _ = write_frame(&mut output, &Value::obj(vec![("result", Value::Null)]));
-            break;
+            let params = call.get("params").unwrap_or(&Value::Null);
+            respond(&call, handle_request(&shared, method, params))?;
         }
-        let reply = match handle_request(&shared, method, params) {
-            Ok(val) => Value::obj(vec![("result", val)]),
-            Err(err) => Value::obj(vec![("error", Value::s(err))]),
-        };
-        if let Err(e) = write_frame(&mut output, &reply) {
-            eprintln!("street-battery-guard: frame write error: {e}");
-            break;
-        }
-    }
-
-    {
-        let (lock, cv) = &*shared;
-        let mut st = lock.lock().unwrap();
-        st.stop = true;
-        cv.notify_all();
-    }
+        Ok(())
+    })();
+    shared.0.lock().unwrap().stop = true;
+    shared.1.notify_all();
     let _ = worker.join();
+    result
 }
 
 #[cfg(test)]
@@ -612,7 +631,7 @@ mod tests {
         );
         assert_eq!(
             match_fast_command("заряди до 100"),
-            Some(FastCmd::SetMode(Mode::Street))
+            Some(FastCmd::SetMode(Mode::Off))
         );
         // Не перехватываем посторонние фразы
         assert_eq!(match_fast_command("какая погода на улице"), None);

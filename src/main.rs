@@ -145,7 +145,7 @@ fn parse_args() -> Result<Args, String> {
                 std::process::exit(0);
             }
             "version" => {
-                println!("battery-guard {VERSION}");
+                println!("battery-guard v{}", VERSION.trim_start_matches('v'));
                 std::process::exit(0);
             }
             _ => return Err(format!("неизвестный флаг -{name}")),
@@ -177,6 +177,8 @@ fn run(args: &Args) -> i32 {
         verbose: args.verbose,
     };
 
+    let mut alerts = battery_guard::alerts::Alerts::default();
+    let started = std::time::Instant::now();
     let mut tick: u64 = 0;
     let mut last_mode: Option<Mode> = None;
     let mut last_cfg_err: Option<String> = None;
@@ -247,13 +249,16 @@ fn run(args: &Args) -> i32 {
         let volt_ok = if cfg.vbus_node.is_empty() {
             true
         } else {
-            read_int(&Path::new(&cfg.charger_dir).join(&cfg.vbus_node)).is_ok()
+            read_int(&Path::new(&cfg.charger_dir).join(&cfg.vbus_node)).is_ok_and(|v| v > 0)
         };
 
-        let temp_str = |t: Option<i32>| format!("{:.1}", t.unwrap_or(0) as f64 / 10.0);
+        let temp_str = |t: Option<i32>| {
+            t.map(|v| format!("{:.1}", v as f64 / 10.0))
+                .unwrap_or_else(|| "н/д".into())
+        };
 
         match cap {
-            Err(e) => {
+            Err(ref e) => {
                 if tick % HEARTBEAT == 1 {
                     let msg = format!("ёмкость батареи недоступна: {e}");
                     if last_cap_err.as_deref() != Some(msg.as_str()) {
@@ -265,9 +270,9 @@ fn run(args: &Args) -> i32 {
             Ok(cap) => {
                 last_cap_err = None;
                 if temp.is_none() && tick % HEARTBEAT == 1 {
-                    logger.log("датчик температуры недоступен — термозащита не активна");
+                    logger.log("датчик температуры недоступен — состояние зарядки не меняю");
                 }
-                if !volt_ok || sw.is_err() {
+                if !volt_ok || !matches!(sw, Ok(0 | 1)) {
                     if tick % HEARTBEAT == 1 {
                         logger.log(&format!(
                             "пульс: режим={} кап={} темп={} статус={} — контроллер офлайн (нет кабеля?), пропуск",
@@ -277,8 +282,7 @@ fn run(args: &Args) -> i32 {
                             status
                         ));
                     }
-                } else {
-                    let sw = sw.unwrap();
+                } else if let Ok(sw) = sw {
                     let (desired, reason) = decide(mode, cap, temp, sw, &cfg);
                     if desired != sw {
                         if args.dry_run {
@@ -331,6 +335,20 @@ fn run(args: &Args) -> i32 {
             }
         }
 
+        if !args.dry_run {
+            if let Ok(cap) = cap {
+                let state = if volt_ok {
+                    read_int(&switch_path).ok()
+                } else {
+                    None
+                };
+                if let Some(msg) =
+                    alerts.update(started.elapsed(), cap, temp, cfg.temp_stop, volt_ok, state)
+                {
+                    logger.log(&format!("ПРЕДУПРЕЖДЕНИЕ: {msg}"));
+                }
+            }
+        }
         if args.once {
             return 0;
         }
